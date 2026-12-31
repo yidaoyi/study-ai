@@ -13,8 +13,58 @@ const ZHIPU_API_URL = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
 const MODEL = 'glm-4-flash';
 
 const STUDY_STORE = 'study-data';
-const STUDY_KEY = 'main';
+/* ⚠️ v1.7.0 修复隐藏 bug：这里原来写死 'main'，但主人的数据按身份码存在 'u:maidong' 分片
+ * （见 study.js / chat.js 的 KEY 规则）。也就是说：上线以来每日提醒一直在读一个空抽屉，
+ * summarizeStudy 永远拿到 null，推送永远是"新手问候"。改成主人的真实分片。 */
+const STUDY_KEY = 'u:maidong';
 const ONEMIECE_STATS_URL = 'https://onepieceai.netlify.app/.netlify/functions/stats';
+
+/* 题库静态文件（3MB），require 一次会被 esbuild 打进函数包，进程内常驻 —— 每天 2 次调用无所谓 */
+let QUESTIONS = null;
+function loadQuestions() {
+  if (QUESTIONS) return QUESTIONS;
+  try {
+    QUESTIONS = require('../../data/questions/questions.json');
+  } catch (err) {
+    console.error('题库加载失败：', err.message);
+    QUESTIONS = null;
+  }
+  return QUESTIONS;
+}
+
+/* 挑一道推送用题：优先「最近答错的题」（错题重练是最强的回来理由）；
+ * 还没刷过题时，按日期从没做过的题里轮换一道 —— 保证推送永远带一道真题。 */
+function pickPushQuestion(d) {
+  const qs = loadQuestions();
+  if (!qs || !qs.questions || !qs.questions.length) return null;
+  const rec = (d && d.quiz) || {};
+  const wrongKeys = Object.keys(rec)
+    .filter((k) => rec[k] && rec[k].ok === false)
+    .sort((a, b) => (rec[b].t || 0) - (rec[a].t || 0));
+  if (wrongKeys.length) {
+    const q = qs.questions.find((x) => String(x.i) === String(wrongKeys[0]));
+    if (q) return { q, kind: 'wrong', picked: rec[wrongKeys[0]].a };
+  }
+  const doneSet = new Set(Object.keys(rec));
+  const undone = qs.questions.filter((x) => !doneSet.has(String(x.i)));
+  const pool = undone.length ? undone : qs.questions;
+  const day = Math.floor(Date.now() / 86400000);
+  const q = pool[day % pool.length];
+  return q ? { q, kind: undone.length ? 'fresh' : 'again', picked: null } : null;
+}
+
+function questionMarkdown(item) {
+  const letters = ['A', 'B', 'C', 'D', 'E'];
+  const lines = [];
+  lines.push('**' + String(item.q || '').slice(0, 180) + '**');
+  (item.o || []).forEach((t, i) => {
+    const mark = item.a === letters[i] ? ' ✅' : '';
+    lines.push('> ' + letters[i] + '. ' + String(t).slice(0, 80) + mark);
+  });
+  if (item.r) lines.push('');
+  lines.push(item.r ? '📖 解析：' + String(item.r).slice(0, 240) : '📖 题库没给这条的解析，打开站点看完整题面。');
+  return lines.join('\n');
+}
 
 function getBeijingHour(date = new Date()) {
   return new Date(date.getTime() + 8 * 3600 * 1000).getUTCHours();
@@ -124,6 +174,46 @@ async function sendToWeCom(title, content, siteUrl) {
   return resp.json();
 }
 
+/* 角色提醒的安全包装：AI 挂了就用 fallback 兜底，绝不阻断推送 */
+async function safeReminder(crew, personaText, slot, studyLine, exerciseLine) {
+  try {
+    const reminder = await generateReminder(crew, personaText, slot, studyLine, exerciseLine);
+    return { reminder: reminder, aiUsed: true };
+  } catch (err) {
+    return { reminder: crew.fallback || '该温书啦！今天也动一动～', aiUsed: false };
+  }
+}
+
+/* AI 开场白（morning 错题推送用）：一句角色口吻的话领出下面这道题。
+ * 失败不阻断 —— 推送主体是题目本身，AI 只是添头。 */async function generateOpener(crew, personaText, studyLine) {
+  try {
+    const apiKey = process.env.ZHIPU_API_KEY;
+    if (!apiKey) throw new Error('no key');
+    const resp = await fetch(ZHIPU_API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [
+          { role: 'system', content: buildSystem(crew, personaText) },
+          {
+            role: 'user',
+            content: `麦冬的进度：${studyLine}。\n现在早上7点。请用你角色的一两句话（30字以内）叫她来做今天这道题，只输出这一句话，不要markdown，不要罗列数据。`,
+          },
+        ],
+        temperature: 0.9,
+        max_tokens: 60,
+      }),
+    });
+    if (!resp.ok) throw new Error('zhipu ' + resp.status);
+    const j = await resp.json();
+    const text = (j?.choices?.[0]?.message?.content || '').trim();
+    return text ? text.slice(0, 80) : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 exports.handler = async (event) => {
   connectLambda(event);
   if (event.httpMethod !== 'GET' && event.httpMethod !== 'POST') {
@@ -141,28 +231,57 @@ exports.handler = async (event) => {
   const p = pickPersona(studyData, crew.name);
   const personaText = p.on ? p.text : '';
 
-  let reminder;
-  let aiUsed = true;
-  try {
-    reminder = await generateReminder(crew, personaText, slot, studyLine, exerciseLine);
-  } catch (err) {
-    aiUsed = false;
-    reminder = crew.fallback || '该温书啦！今天也动一动～';
+  const siteUrl = process.env.URL || process.env.SITE_URL || 'https://studyai.netlify.app';
+  let title;
+  let body;
+  let aiUsed = false;
+
+  if (slot === 'morning') {
+    /* ===== 早上 7 点：昨日错题 / 今日一题 —— 推送本身就是学习内容 ===== */
+    const item = pickPushQuestion(studyData);
+    const opener = await generateOpener(crew, personaText, studyLine);
+    aiUsed = !!opener;
+
+    if (item) {
+      const head = item.kind === 'wrong'
+        ? `你上次这道题选了 ${item.picked || '？'}，答错了。热乎的，趁早重做：`
+        : item.kind === 'fresh'
+          ? '今天这道你还没做过，先试试：'
+          : '题都过了一遍的话，就从头再轮一轮，这道再来一次：';
+      title = `${crew.emoji} ${crew.name}·今日一题`;
+      body = [
+        opener || '来都来了，刷一题是一题。',
+        '',
+        head,
+        '',
+        questionMarkdown(item.q),
+        '',
+        `[✏️ 打开重做](${siteUrl}/index.html#quiz)`,
+      ].join('\n');
+    } else {
+      const r = await safeReminder(crew, personaText, slot, studyLine, exerciseLine);
+      title = `${crew.emoji} ${crew.name}喊你学习啦`;
+      body = r.reminder + `\n[📋 打开学习陪伴台](${siteUrl})`;
+      aiUsed = r.aiUsed;
+    }
+  } else {
+    /* ===== 下午 1 点：进度 + 角色问候（数据修复后 studyLine 是真实的了） ===== */
+    const r = await safeReminder(crew, personaText, slot, studyLine, exerciseLine);
+    title = `${crew.emoji} ${crew.name}喊你学习啦`;
+    body = r.reminder + `\n[📋 打开学习陪伴台](${siteUrl})`;
+    aiUsed = r.aiUsed;
   }
 
-  const title = `${crew.emoji} ${crew.name}喊你学习啦`;
-  const siteUrl = process.env.URL || process.env.SITE_URL || 'https://studyai.netlify.app';
-
   try {
-    const result = await sendToWeCom(title, reminder, siteUrl);
+    const result = await sendToWeCom(title, body, siteUrl);
     return {
       statusCode: 200,
-      body: JSON.stringify({ ok: true, date: date.toISOString(), slot, crew: crew.name, emoji: crew.emoji, title, reminder, aiUsed, studyLine, exerciseLine, siteUrl, wecom: result }),
+      body: JSON.stringify({ ok: true, date: date.toISOString(), slot, crew: crew.name, emoji: crew.emoji, title, reminder: body, aiUsed, studyLine, exerciseLine, siteUrl, wecom: result }),
     };
   } catch (err) {
     return {
       statusCode: 502,
-      body: JSON.stringify({ ok: false, error: err.message, slot, title, reminder, siteUrl }),
+      body: JSON.stringify({ ok: false, error: err.message, slot, title, reminder: body, siteUrl }),
     };
   }
 };

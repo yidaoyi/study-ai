@@ -4,6 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>来都来了 · 中医执业医师 AI 陪伴自习</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="theme-color" content="#2f6b5f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="来都来了">
 <style>
   :root {
     --bg: #f5f3ee;
@@ -360,6 +368,14 @@
         <div class="progress-line"><span style="font-size:13px;width:52px">理论</span><div class="bar"><i id="barTheory" style="width:0"></i></div><span class="pct" id="pctTheory"></span></div>
         <div class="faint" style="font-size:12px;margin-top:6px">点圆圈：未开始 → 1 轮 → 2 轮 → 3 轮+。轮次代表你刷过几遍，越多越熟。</div>
       </div>
+      <div class="card" id="dailyCard">
+        <h2>今日一题 <span class="phrase-cat" id="dailyMeta">每天一道，答完看解析</span></h2>
+        <div id="dailyBody"><span class="faint">题库准备中…</span></div>
+      </div>
+      <div class="card">
+        <h2>刷题战报 <span class="phrase-cat" id="reportMeta"></span></h2>
+        <div id="quizReport" class="muted" style="font-size:13px">统计加载中…</div>
+      </div>
       <div class="card">
         <h2>先贤寄语 <span class="phrase-cat" id="phraseCat">每日一句</span></h2>
         <div class="phrase-text" id="phraseText">…</div>
@@ -510,6 +526,22 @@
         <div class="quiz-startrow">
           <button class="btn primary" id="shangStart">开始刷伤寒题</button>
           <button class="btn" id="shangWrong">只刷我错的</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>刷题战报</h2>
+        <div id="shReport" class="muted" style="font-size:13px">统计加载中…</div>
+      </div>
+      <div class="card">
+        <h2>试点：答对自动同步大纲</h2>
+        <div class="field" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:14px;cursor:pointer">
+            <input type="checkbox" id="shAuto"> 答对伤寒题，自动给大纲「伤寒论」对应细目 +1 轮
+          </label>
+        </div>
+        <div class="hint" style="font-size:12px;margin-top:6px">
+          按题目里出现的<b>方剂名</b>对应到《伤寒论》条文的细目（如题干考"小柴胡汤"就点亮含小柴胡汤条文的那条）。
+          对应不上的题不加、3 轮封顶、大纲页随时可以「×」清零重记。默认关，试运行。
         </div>
       </div>
       <div class="card">

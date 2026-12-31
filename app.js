@@ -326,6 +326,11 @@ const collectSkillIds = () =>
 
 /* ============ 今日 ============ */
 let phraseOffset = 0;
+function escapeHTML(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
 function renderToday() {
   const now = new Date();
   const week = "日一二三四五六"[now.getDay()];
@@ -366,6 +371,214 @@ function renderToday() {
   $("pctSkill").textContent = progressLabel(sk);
   $("pctTheory").textContent = progressLabel(th);
   renderPhrase();
+  renderQuizReport();     // 战报 + 今日一题（异步，题库到了自己刷新）
+  renderDailyQuestion();
+}
+
+/* ============ 刷题战报（v1.7.0） ============
+ * 回答三个问题：做了多少、错题还剩多少、错的题消灭了多少。
+ * 「消亡」= 曾经答错、最近一次答对的题（错题本自动移出）。 */
+function quizReportData() {
+  const rec = quizRec();
+  let done = 0, wrongNow = 0, everWrong = 0, died = 0, todayAnswers = 0, todayRight = 0;
+  const today = todayStr();
+  const bj = (t) => new Date(new Date(t).getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  for (const k in rec) {
+    const r = rec[k];
+    done++;
+    const hist = Array.isArray(r.hist) && r.hist.length ? r.hist : [{ a: r.a, ok: r.ok, t: r.t }];
+    const everBad = hist.some((h) => h && h.ok === false);
+    if (r.ok === false) wrongNow++;
+    if (everBad) everWrong++;
+    if (everBad && r.ok === true) died++;
+    for (const h of hist) {
+      if (h && h.t && bj(h.t) === today) { todayAnswers++; if (h.ok === true) todayRight++; }
+    }
+  }
+  return {
+    done, wrongNow, everWrong, died, todayAnswers, todayRight,
+    killRate: everWrong ? Math.round((died / everWrong) * 100) : 0,
+  };
+}
+
+function quizReportHTML() {
+  const s = quizReportData();
+  if (!s.done) {
+    return "还没开刷。下面「今日一题」就是你的第一题 —— 点一个选项就算开始。";
+  }
+  const lines = [
+    "累计做过 <b>" + s.done + "</b> 题，错题还剩 <b>" + s.wrongNow + "</b> 道待消灭。",
+    "曾经做错过的 " + s.everWrong + " 题里，已重做答对 <b>" + s.died + "</b> 题（消亡率 " + s.killRate + "%）。",
+  ];
+  if (s.todayAnswers) {
+    lines.push("今天已答 " + s.todayAnswers + " 次，对 " + s.todayRight + " 次。");
+  } else {
+    lines.push("今天还没动过笔 —— 今日一题就在上面。");
+  }
+  if (s.wrongNow) {
+    lines.push('<button class="btn" id="reportWrongBtn" style="margin-top:8px">去消灭错题（' + s.wrongNow + "）</button>");
+  }
+  return lines.join("<br>") ;
+}
+
+function renderQuizReport() {
+  const el = $("quizReport");
+  if (el) {
+    el.innerHTML = quizReportHTML();
+    const btn = $("reportWrongBtn");
+    if (btn) btn.onclick = () => {
+      quizFilter.only = "wrong";
+      switchPage("quiz");
+      startQuiz();
+    };
+  }
+  const sh = $("shReport");
+  if (sh) {
+    const s = quizReportData();
+    const rec = quizRec();
+    const shRecs = Object.keys(rec).filter((k) => {
+      const q = quizBank && quizBank.questions.find((x) => String(x.i) === String(k));
+      return q && isShang(q);
+    });
+    const shWrong = shRecs.filter((k) => rec[k].ok === false).length;
+    sh.innerHTML = shRecs.length
+      ? "伤寒题已做 <b>" + shRecs.length + "</b> 道，错的还剩 <b>" + shWrong + "</b> 道。" + (shWrong ? '<button class="btn" id="shReportWrong" style="margin-top:8px">只刷伤寒错题</button>' : "全对，漂亮。")
+      : "伤寒题还没开刷。「开始刷伤寒题」就是你的第一题。";
+    const b = $("shReportWrong");
+    if (b) b.onclick = () => { quizFilter.only = "shangw"; switchPage("quiz"); startQuiz(); };
+  }
+  const meta = $("reportMeta");
+  if (meta) meta.textContent = s.done ? "消亡率 = 曾错已对的题 ÷ 曾错过的题" : "从今天这道开始";
+}
+
+/* ============ 今日一题（v1.7.0 试点） ============
+ * 每天从题库稳定挑一道（优先没做过的），就地作答就地判分。
+ * 用日期当随机种子 —— 同一天打开多少次都是同一道，可以跟朋友对答案。 */
+let dailyQ = null;
+let dailyDone = false;
+
+async function renderDailyQuestion() {
+  const body = $("dailyBody");
+  if (!body) return;
+  const bank = await ensureQuizBank();
+  if (!bank || !bank.questions || !bank.questions.length) {
+    body.innerHTML = '<span class="faint">题库没加载出来，刷新试试。</span>';
+    return;
+  }
+  if (!dailyQ) {
+    const rec = quizRec();
+    const seed = Number(todayStr().replace(/-/g, ""));
+    const undone = bank.questions.filter((q) => !rec[q.i]);
+    const pool = undone.length ? undone : bank.questions;
+    dailyQ = pool[seed % pool.length];
+  }
+  if (!dailyQ) return;
+  if (dailyDone) return;                       // 答完当天就定格，不再重渲染
+
+  const q = dailyQ;
+  const letters = ["A", "B", "C", "D", "E"];
+  const meta = $("dailyMeta");
+  if (meta) {
+    const rec = quizRec()[q.i];
+    meta.textContent = (rec ? "做过 " + rec.n + " 次 · " : "") + "答完可去刷题页看同款解析";
+  }
+  let html = '<div style="font-size:14px;line-height:1.7;margin-bottom:10px">' + escapeHTML(String(q.q || "")) + "</div>";
+  html += '<div id="dailyOpts">';
+  (q.o || []).forEach((t, i) => {
+    html += '<button class="quiz-opt" data-letter="' + letters[i] + '" style="display:block;width:100%;text-align:left;margin-bottom:8px;padding:9px 12px;border:1px solid var(--border);border-radius:10px;background:var(--card);color:var(--ink);font-size:14px;cursor:pointer">' + letters[i] + ". " + escapeHTML(String(t)) + "</button>";
+  });
+  html += "</div><div id=\"dailyResult\"></div>";
+  body.innerHTML = html;
+
+  body.querySelectorAll(".quiz-opt").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const letter = btn.dataset.letter;
+      const ok = letter === q.a;
+      const rec = quizRec();
+      const now = Date.now();
+      const old = rec[q.i];
+      if (old) {
+        const base = Array.isArray(old.hist) && old.hist.length ? old.hist : [{ a: old.a, ok: old.ok, t: old.t }];
+        old.hist = base.concat([{ a: letter, ok: ok, t: now }]);
+        old.a = letter; old.ok = ok; old.t = now; old.n = old.hist.length;
+      } else {
+        rec[q.i] = { a: letter, ok: ok, t: now, n: 1, hist: [{ a: letter, ok: ok, t: now }] };
+      }
+      saveSoon();
+      if (ok) Sound.checkin();
+      // 上色
+      body.querySelectorAll(".quiz-opt").forEach((b) => {
+        b.classList.add("locked");
+        b.disabled = true;
+        if (b.dataset.letter === q.a) { b.style.borderColor = "var(--primary)"; b.style.background = "var(--primary-soft)"; }
+        if (b.dataset.letter === letter && !ok) { b.style.borderColor = "var(--danger)"; b.style.background = "#fbeae9"; }
+      });
+      const reason = String(q.r || "");
+      $("dailyResult").innerHTML =
+        '<div style="margin-top:10px;font-size:14px"><b style="color:' + (ok ? "var(--primary)" : "var(--danger)") + '">' +
+        (ok ? "答对了。" : "错了，正确答案是 " + q.a + "。") + "</b>" +
+        (reason ? '<div class="muted" style="margin-top:6px;line-height:1.7">' + escapeHTML(reason) + "</div>" : '<div class="faint" style="margin-top:6px">（题库没给解析）</div>') +
+        (ok && isShang(q) ? '<div class="faint" style="margin-top:6px;font-size:12px">这是伤寒相关题，可去陪伴页让郝万山展开讲。</div>' : "") +
+        "</div>";
+      dailyDone = true;
+      const synced = ok ? syncShanghanOutline(q) : null;
+      if (synced) toast("大纲同步：「" + synced.path + "」+1 轮");
+      renderQuizReport();
+    });
+  });
+}
+
+/* ============ 伤寒题 → 大纲自动加轮（v1.7.0 试点，默认关） ============
+ * 开关存 localStorage["study_shAuto"]。映射逻辑：
+ * 大纲《伤寒论》单元的条文里普遍是「XX汤主之」，把每个条文里的方名抽出来建立
+ * 「方名 → 细目 key」的表；答题时题干命中的方名优先（考的就是它），解析兜底。
+ * 对应不上就不加 —— 宁可少记，不虚报。 */
+let shMap = null;
+/* OCR 把大纲条文断行时产生的假方名（如「桂枝甘草汤」断成「…枝甘草汤」），
+ * 不剔除会让没有这些方的题误点亮大纲。2027-01-01 实测只有这两个碎片。 */
+const SHANG_MAP_BLOCK = ["枝甘草汤", "苓汤"];
+function buildShanghanMap() {
+  if (shMap || !outline) return shMap;
+  shMap = {};
+  const re = /([\u4e00-\u9fa5]{1,10}(?:汤|丸|散))主之|宜([\u4e00-\u9fa5]{1,10}(?:汤|丸|散))/g;
+  for (const part of outline.theory.parts) {
+    for (const sub of part.subjects) {
+      for (const unit of sub.units) {
+        if (unit.name !== "伤寒论") continue;
+        for (const item of unit.items) {
+          const key = theoryKey(part.id, sub.id, unit.id, item.id);
+          const text = (item.points || []).join(" ");
+          let m;
+          re.lastIndex = 0;
+          while ((m = re.exec(text))) {
+            const fang = m[1] || m[2];
+            if (fang && fang.length >= 3 && !SHANG_MAP_BLOCK.includes(fang) && !shMap[fang]) {
+              shMap[fang] = { key: key, path: unit.name + "·" + item.name };
+            }
+          }
+        }
+      }
+    }
+  }
+  return shMap;
+}
+
+function syncShanghanOutline(q) {
+  if (localStorage.getItem("study_shAuto") !== "1") return null;
+  const map = buildShanghanMap();
+  if (!map || !isShang(q)) return null;
+  const qText = String(q.q || "");
+  const allText = qText + " " + String(q.r || "");
+  let target = null;
+  for (const fang in map) { if (qText.includes(fang)) { target = map[fang]; break; } }   // 题干优先
+  if (!target) { for (const fang in map) { if (allText.includes(fang)) { target = map[fang]; break; } } }
+  if (!target) return null;
+  const cur = data.checkedItems[target.key] || 0;
+  if (cur >= 3) return null;                       // 与手动勾一致：3 轮封顶
+  data.checkedItems[target.key] = cur + 1;
+  saveSoon();
+  renderToday();
+  return target;
 }
 
 function renderPhrase() {
@@ -841,6 +1054,12 @@ function answerQuiz(letter) {
   showQuizHistory(rec[q.i]);
   showHaoButton(q);
 
+  // 试点（默认关）：答对伤寒题，自动给大纲「伤寒论」对应细目 +1 轮
+  if (ok) {
+    const synced = syncShanghanOutline(q);
+    if (synced) toast("大纲同步：「" + synced.path + "」+1 轮");
+  }
+
   // 答对：留 900ms 看一眼就自动进下一题（蓝基因的手感）
   // 答错：不自动跳，停在这儿把解析看完，自己点「下一题」
   // at 记下答题时的题号：若这 900ms 内你自己翻页了，就不抢你的操作
@@ -929,6 +1148,20 @@ async function askHao() {
 async function renderShangHan() {
   await ensureQuizBank();
   $("haoSwitch").textContent = "讲题按钮：" + (haoOn ? "开" : "关");
+  const shAuto = $("shAuto");
+  if (shAuto) {
+    shAuto.checked = localStorage.getItem("study_shAuto") === "1";
+    if (!shAuto.dataset.bound) {
+      shAuto.addEventListener("change", () => {
+        localStorage.setItem("study_shAuto", shAuto.checked ? "1" : "0");
+        toast(shAuto.checked
+          ? "试点开启：答对伤寒题会自动给大纲「伤寒论」细目 +1 轮"
+          : "已关闭自动同步，大纲只跟着手动勾走");
+      });
+      shAuto.dataset.bound = "1";
+    }
+  }
+  renderQuizReport();
   if (!quizBank) { $("shangCount").textContent = "题库加载失败，刷新页面重试"; return; }
   const all = quizBank.questions.filter(isShang);
   const rec = quizRec();
@@ -1158,11 +1391,23 @@ async function init() {
   }
   markSaved();
   const hash = location.hash.replace("#", "");
-  if (["today", "outline", "calendar", "companion", "settings"].includes(hash)) switchPage(hash);
+  if (["today", "outline", "calendar", "companion", "settings", "quiz", "shanghan"].includes(hash)) {
+    switchPage(hash);
+  } else if (UID === "maidong" && Object.keys(quizRec()).some((k) => quizRec()[k].ok === false)) {
+    // P2 试点：主人 + 有错题 + 没指定页面 → 打开直达错题，少一次找路
+    quizFilter.only = "wrong";
+    switchPage("quiz");
+  }
   window.addEventListener("hashchange", () => {
     const h = location.hash.replace("#", "");
-    if (["today", "outline", "calendar", "companion", "settings"].includes(h)) switchPage(h);
+    if (["today", "outline", "calendar", "companion", "settings", "quiz", "shanghan"].includes(h)) switchPage(h);
   });
+
+  // PWA：注册 Service Worker（离线可刷题，可装到手机桌面）
+  if ("serviceWorker" in navigator &&
+      (location.protocol === "https:" || ["localhost", "127.0.0.1"].includes(location.hostname))) {
+    try { navigator.serviceWorker.register("/sw.js").catch(() => {}); } catch (e) { /* 忽略 */ }
+  }
 }
 
 init();
